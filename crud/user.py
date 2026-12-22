@@ -6,7 +6,7 @@ from core.security import create_access_token, create_refresh_token, hash_passwo
 from models.users import Users
 
 
-async def register_user(db: AsyncSession, email: str, password: str) -> Users:
+async def register_user(db: AsyncSession, email: str, password_hash: str, username: str) -> Users:
     stmt = select(Users).where(Users.email == email.lower())
     existing = await db.scalar(stmt)
     if existing is not None:
@@ -17,7 +17,8 @@ async def register_user(db: AsyncSession, email: str, password: str) -> Users:
 
     user = Users(
         email=email.lower(),
-        password_hash=hash_password(password),
+        username=username.lower(),
+        password_hash=hash_password(password_hash),
     )
     db.add(user)
     await db.commit()

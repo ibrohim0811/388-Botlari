@@ -1,5 +1,9 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 import jwt
+import json
+import secrets
+import redis.asyncio as aioredis
+from passlib.context import CryptContext
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,15 +17,90 @@ from schemas.user import (
     RegisterRequest,
     TokenPairResponse,
     UserResponse,
+    VerifyRegisterRequest
 )
 from crud.user import authenticate_user, issue_token_pair, register_user
+from tasks.email_task import send_otp_email
+from sqlalchemy.exc import IntegrityError
+
 
 router = APIRouter(prefix="/auth", tags=["Auth"])
+redis_client = aioredis.from_url("redis://127.0.0.1:6379/1", decode_responses=True)
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+OTP_TTL = 300        # 5 daqiqa
+MAX_ATTEMPTS = 5     # noto'g'ri urinishlar limiti
+
+@router.post("/register")
+async def register_pending(payload: RegisterRequest):
+    email = payload.email.lower()
+    username = payload.username.strip()
+
+    # 2. Cooldown tekshiruvi
+    cooldown_key = f"otp_cooldown:{email}"
+    if await redis_client.exists(cooldown_key):
+        raise HTTPException(status_code=429, detail="1 daqiqadan keyin qayta urinib ko'ring")
+
+    # 3. Parolni hash qilish va OTP yaratish
+    password_hash = pwd_context.hash(payload.password)
+    code = f"{secrets.randbelow(1_000_000):06d}"
+
+    pending_data = {
+        "email": email,
+        "username": username,
+        "password_hash": password_hash,
+        "code": code,
+        "attempts": 0,
+    }
+
+    await redis_client.setex(f"pending_reg:{email}", OTP_TTL, json.dumps(pending_data))
+    await redis_client.setex(cooldown_key, 60, "1")
+
+    # 5. Celery orqali Resend bilan email yuborish
+    send_otp_email.delay(email, code)
+
+    return {"message": "Tasdiqlash kodi emailingizga yuborildi", "expires_in": OTP_TTL}
 
 
-@router.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
-async def register(payload: RegisterRequest, db: AsyncSession = Depends(get_db)) -> Users:
-    return await register_user(db, payload.email, payload.password)
+@router.post("/verify-register")
+async def verify_and_create_user(payload: VerifyRegisterRequest, db: AsyncSession = Depends(get_db)):
+    email = payload.email.lower()
+    key = f"pending_reg:{email}"
+
+    raw = await redis_client.get(key)
+    if not raw:
+        raise HTTPException(status_code=400, detail="Kod muddati tugagan yoki so'rov topilmadi")
+
+    data = json.loads(raw)
+
+    if data["attempts"] >= MAX_ATTEMPTS:
+        await redis_client.delete(key)
+        raise HTTPException(status_code=429, detail="Urinishlar limiti tugadi, qaytadan ro'yxatdan o'ting")
+
+    # Constant-time solishtirish
+    if not secrets.compare_digest(data["code"], payload.code.strip()):
+        data["attempts"] += 1
+        ttl = await redis_client.ttl(key)
+        if ttl > 0:
+            await redis_client.setex(key, ttl, json.dumps(data))
+        raise HTTPException(status_code=400, detail="Noto'g'ri tasdiqlash kodi")
+
+    # DB'ga saqlash (race condition uchun DB'da unique constraint ham bo'lsin)
+    try:
+        user = await register_user(
+            db,
+            email=data["email"],
+            username=data["username"],
+            password_hash=data["password_hash"],
+        )
+    except IntegrityError:
+        raise HTTPException(status_code=409, detail="Email yoki username allaqachon ro'yxatdan o'tgan")
+
+    # Muvaffaqiyatli yaratilgach Redis'dagi vaqtinchalik yozuvni o'chiramiz
+    await redis_client.delete(key)
+    await redis_client.delete(f"otp_cooldown:{email}")
+
+    return {"id": user.id, "email": user.email, "username": user.username, "status": "created"}
 
 
 @router.post("/login", response_model=TokenPairResponse)

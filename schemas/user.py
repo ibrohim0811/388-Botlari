@@ -1,12 +1,20 @@
 from datetime import datetime
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 
 class RegisterRequest(BaseModel):
     email: EmailStr
-    username: str
+    username: str = Field(min_length=3, max_length=255)
     password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, v: str) -> str:
+        cleaned = v.strip().lower()
+        if len(cleaned) < 3:
+            raise ValueError("Username kamida 3 ta belgidan iborat bo'lishi kerak")
+        return cleaned
 
 
 class LoginRequest(BaseModel):
@@ -27,6 +35,7 @@ class TokenPairResponse(BaseModel):
 class UserResponse(BaseModel):
     id: int
     email: EmailStr
+    username: str
     is_active: bool
     created_at: datetime
 

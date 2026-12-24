@@ -1,15 +1,19 @@
+import json
+import os
+import secrets
+
+from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, HTTPException, status
 import jwt
-import json
-import secrets
 import redis.asyncio as aioredis
-from passlib.context import CryptContext
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.deps import get_current_user
-from core.security import decode_token
+from core.security import decode_token, hash_password
 from core.sessions import get_db
+from crud.user import authenticate_user, issue_token_pair, register_user
 from models.users import Users
 from schemas.user import (
     LoginRequest,
@@ -17,24 +21,36 @@ from schemas.user import (
     RegisterRequest,
     TokenPairResponse,
     UserResponse,
-    VerifyRegisterRequest
+    VerifyRegisterRequest,
 )
-from crud.user import authenticate_user, issue_token_pair, register_user
 from tasks.email_task import send_otp_email
-from sqlalchemy.exc import IntegrityError
 
+load_dotenv()
 
 router = APIRouter(prefix="/auth", tags=["Auth"])
-redis_client = aioredis.from_url("redis://127.0.0.1:6379/1", decode_responses=True)
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+REDIS_OTP_URL = os.getenv("REDIS_OTP_URL", "redis://127.0.0.1:6379/1")
+redis_client = aioredis.from_url(REDIS_OTP_URL, decode_responses=True)
 
 OTP_TTL = 300        # 5 daqiqa
 MAX_ATTEMPTS = 5     # noto'g'ri urinishlar limiti
 
+
 @router.post("/register")
-async def register_pending(payload: RegisterRequest):
+async def register_pending(payload: RegisterRequest, db: AsyncSession = Depends(get_db)):
     email = payload.email.lower()
-    username = payload.username.strip()
+    username = payload.username.strip().lower()
+
+    # 1. Email va username band emasligini tekshirish
+    if await db.scalar(select(Users).where(Users.email == email)) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Bu email allaqachon ro'yxatdan o'tgan",
+        )
+    if await db.scalar(select(Users).where(Users.username == username)) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Bu username allaqachon band",
+        )
 
     # 2. Cooldown tekshiruvi
     cooldown_key = f"otp_cooldown:{email}"
@@ -42,7 +58,7 @@ async def register_pending(payload: RegisterRequest):
         raise HTTPException(status_code=429, detail="1 daqiqadan keyin qayta urinib ko'ring")
 
     # 3. Parolni hash qilish va OTP yaratish
-    password_hash = pwd_context.hash(payload.password)
+    password_hash = hash_password(payload.password)
     code = f"{secrets.randbelow(1_000_000):06d}"
 
     pending_data = {
@@ -80,6 +96,9 @@ async def verify_and_create_user(payload: VerifyRegisterRequest, db: AsyncSessio
     # Constant-time solishtirish
     if not secrets.compare_digest(data["code"], payload.code.strip()):
         data["attempts"] += 1
+        if data["attempts"] >= MAX_ATTEMPTS:
+            await redis_client.delete(key)
+            raise HTTPException(status_code=429, detail="Urinishlar limiti tugadi, qaytadan ro'yxatdan o'ting")
         ttl = await redis_client.ttl(key)
         if ttl > 0:
             await redis_client.setex(key, ttl, json.dumps(data))
@@ -94,6 +113,7 @@ async def verify_and_create_user(payload: VerifyRegisterRequest, db: AsyncSessio
             password_hash=data["password_hash"],
         )
     except IntegrityError:
+        await db.rollback()
         raise HTTPException(status_code=409, detail="Email yoki username allaqachon ro'yxatdan o'tgan")
 
     # Muvaffaqiyatli yaratilgach Redis'dagi vaqtinchalik yozuvni o'chiramiz

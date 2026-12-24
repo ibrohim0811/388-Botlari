@@ -11,10 +11,13 @@ password_hasher = PasswordHash.recommended()
 
 load_dotenv()
 
-JWT_SECRET_KEY=os.getenv("JWT_SECRET_KEY")
-JWT_ALGORITHM=os.getenv("JWT_ALGORITHM")
-ACCESS_TOKEN_EXPIRE_MINUTES=os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES")
-REFRESH_TOKEN_EXPIRE_DAYS=os.getenv("REFRESH_TOKEN_EXPIRE_DAYS")
+JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY")
+JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
+ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "15"))
+REFRESH_TOKEN_EXPIRE_DAYS = int(os.getenv("REFRESH_TOKEN_EXPIRE_DAYS", "7"))
+
+if not JWT_SECRET_KEY:
+    raise RuntimeError("JWT_SECRET_KEY environment variable is not set")
 
 def hash_password(password: str) -> str:
     return password_hasher.hash(password)
@@ -40,7 +43,7 @@ def create_access_token(user_id: int) -> str:
     return _create_token(
         subject=str(user_id),
         token_type="access",
-        expires_delta=timedelta(minutes=int(ACCESS_TOKEN_EXPIRE_MINUTES)),
+        expires_delta=timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
     )
 
 
@@ -48,7 +51,7 @@ def create_refresh_token(user_id: int) -> str:
     return _create_token(
         subject=str(user_id),
         token_type="refresh",
-        expires_delta=timedelta(days=int(REFRESH_TOKEN_EXPIRE_DAYS)),
+        expires_delta=timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS),
     )
 
 

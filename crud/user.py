@@ -2,23 +2,32 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.security import create_access_token, create_refresh_token, hash_password, verify_password
+from core.security import create_access_token, create_refresh_token, verify_password
 from models.users import Users
 
 
 async def register_user(db: AsyncSession, email: str, password_hash: str, username: str) -> Users:
-    stmt = select(Users).where(Users.email == email.lower())
-    existing = await db.scalar(stmt)
-    if existing is not None:
+    normalized_email = email.lower()
+    normalized_username = username.strip().lower()
+
+    existing_email = await db.scalar(select(Users).where(Users.email == normalized_email))
+    if existing_email is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Bu email allaqachon ro'yxatdan o'tgan",
         )
 
+    existing_username = await db.scalar(select(Users).where(Users.username == normalized_username))
+    if existing_username is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Bu username allaqachon band",
+        )
+
     user = Users(
-        email=email.lower(),
-        username=username.lower(),
-        password_hash=hash_password(password_hash),
+        email=normalized_email,
+        username=normalized_username,
+        password_hash=password_hash,
     )
     db.add(user)
     await db.commit()
